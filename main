@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Resume auto-editor.
+
+Reads a base resume, an experience bank, and a job description, then produces a
+tailored resume draft without inventing new experience.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+
+STOP_WORDS = {
+    "a",
+    "about",
+    "above",
+    "across",
+    "after",
+    "all",
+    "also",
+    "an",
+    "and",
+    "any",
+    "are",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "being",
+    "but",
+    "by",
+    "can",
+    "candidate",
+    "company",
+    "could",
+    "day",
+    "description",
+    "do",
+    "each",
+    "experience",
+    "for",
+    "from",
+    "has",
+    "have",
+    "help",
+    "if",
+    "in",
+    "including",
+    "into",
+    "is",
+    "it",
+    "job",
+    "like",
+    "looking",
+    "may",
+    "more",
+    "must",
+    "of",
+    "on",
+    "or",
+    "our",
+    "role",
+    "should",
+    "team",
+    "than",
+    "that",
+    "the",
+    "their",
+    "this",
+    "through",
+    "to",
+    "use",
+    "using",
+    "we",
+    "preferred",
+    "will",
+    "with",
+    "work",
+    "who",
+    "you",
+    "your",
+}
+
+ACTION_VERBS = {
+    "achieved",
+    "automated",
+    "built",
+    "created",
+    "delivered",
+    "designed",
+    "developed",
+    "drove",
+    "enabled",
+    "implemented",
+    "improved",
+    "increased",
+    "launched",
+    "led",
+    "managed",
+    "optimized",
+    "owned",
+    "reduced",
+    "scaled",
+    "shipped",
+    "streamlined",
+}
+
+
+@dataclass(frozen=True)
+class ScoredLine:
+    text: str
+    score: float
+    matches: tuple[str, ...]
+    source: str
+
+
+def read_text(path: Path) -> str:
+    if not path.exists():
+        raise FileNotFoundError(f"Could not find {path}")
+    return path.read_text(encoding="utf-8").strip()
+
+
+def words(text: str) -> list[str]:
+    return re.findall(r"[a-zA-Z][a-zA-Z0-9+#.-]{1,}", text.lower())
+
+
+def keyword_counter(text: str) -> Counter[str]:
+    tokens = [
+        token.strip(".,;:()[]{}")
+        for token in words(text)
+        if token not in STOP_WORDS and len(token) > 2
+    ]
+    phrases = re.findall(r"\b[A-Z][A-Za-z0-9+#.-]*(?:\s+[A-Z][A-Za-z0-9+#.-]*){1,3}\b", text)
+    counter = Counter(tokens)
+    for phrase in phrases:
+        normalized = phrase.lower()
+        if not any(part in STOP_WORDS for part in normalized.split()):
+            counter[normalized] += 2
+    return counter
+
+
+def top_keywords(text: str, limit: int) -> list[str]:
+    counter = keyword_counter(text)
+    return [
+        term
+        for term, _ in counter.most_common()
+        if term not in STOP_WORDS and not any(part in STOP_WORDS for part in term.split())
+    ][:limit]
+
+
+def extract_candidate_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            continue
+        line = re.sub(r"^[-*•]\s+", "", line)
+        first_word = line.split()[0].lower().strip(".,:;") if line.split() else ""
+        looks_like_skill_list = line.count(",") >= 3 and first_word not in ACTION_VERBS
+        if looks_like_skill_list:
+            continue
+        if len(line.split()) >= 4:
+            lines.append(line)
+    return lines
+
+
+def score_lines(lines: list[str], jd_keywords: list[str], source: str) -> list[ScoredLine]:
+    keyword_set = set(jd_keywords)
+    scored: list[ScoredLine] = []
+    for line in lines:
+        line_words = set(words(line))
+        phrase_matches = {
+            keyword
+            for keyword in keyword_set
+            if " " in keyword and keyword.lower() in line.lower()
+        }
+        token_matches = keyword_set.intersection(line_words)
+        matches = tuple(sorted(token_matches.union(phrase_matches)))
+        score = float(len(matches) * 3)
+
+        first_word = line.split()[0].lower().strip(".,:;")
+        if first_word in ACTION_VERBS:
+            score += 1.5
+        if re.search(r"\d|%|\$|x\b", line):
+            score += 1.5
+        if 10 <= len(line.split()) <= 28:
+            score += 0.75
+
+        if matches:
+            scored.append(ScoredLine(text=line, score=score, matches=matches, source=source))
+    return sorted(scored, key=lambda item: item.score, reverse=True)
+
+
+def dedupe_scored(lines: list[ScoredLine], limit: int) -> list[ScoredLine]:
+    seen: set[str] = set()
+    result: list[ScoredLine] = []
+    for line in lines:
+        key = re.sub(r"\W+", "", line.text.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(line)
+        if len(result) == limit:
+            break
+    return result
+
+
+def infer_title(jd_text: str) -> str:
+    for line in jd_text.splitlines():
+        cleaned = line.strip("#: -")
+        if 2 <= len(cleaned.split()) <= 10 and not cleaned.endswith("."):
+            return cleaned
+    return "Target Role"
+
+
+def build_summary(keywords: list[str]) -> str:
+    primary = ", ".join(keywords[:5])
+    secondary = ", ".join(keywords[5:9])
+    if secondary:
+        return f"Experience aligned with {primary}, with additional relevance across {secondary}."
+    return f"Experience aligned with {primary}."
+
+
+def render_resume(
+    title: str,
+    base_resume: str,
+    jd_keywords: list[str],
+    selected_resume_lines: list[ScoredLine],
+    selected_experience_lines: list[ScoredLine],
+) -> str:
+    all_selected = selected_resume_lines + selected_experience_lines
+    matched_terms = sorted({term for item in all_selected for term in item.matches})
+    skills = ", ".join(matched_terms[:24]) if matched_terms else ", ".join(jd_keywords[:16])
+
+    output = [
+        f"# Tailored Resume Draft: {title}",
+        "",
+        "## Targeted Summary",
+        build_summary(jd_keywords),
+        "",
+        "## Relevant Skills",
+        skills,
+        "",
+        "## Selected Resume Highlights",
+    ]
+
+    if selected_resume_lines:
+        for item in selected_resume_lines:
+            output.append(f"- {item.text}")
+    else:
+        output.append("- Add resume bullets that directly match the job description keywords.")
+
+    output.extend(["", "## Additional Experience To Consider"])
+    if selected_experience_lines:
+        for item in selected_experience_lines:
+            output.append(f"- {item.text}")
+    else:
+        output.append("- No matching experience-bank lines found. Add more project, work, and achievement notes.")
+
+    output.extend(
+        [
+            "",
+            "## Keyword Coverage",
+            ", ".join(jd_keywords[:30]),
+            "",
+            "## Original Resume",
+            base_resume.strip(),
+            "",
+            "## Editing Notes",
+            "- Review every selected line for truth and specificity before sending.",
+            "- Add numbers, scope, tools, and outcomes wherever you can verify them.",
+            "- Keep the final resume to one page unless the target role expects more depth.",
+        ]
+    )
+    return "\n".join(output).strip() + "\n"
+
+
+def tailor_resume(args: argparse.Namespace) -> str:
+    resume_text = read_text(args.resume)
+    experience_text = read_text(args.experience)
+    jd_text = read_text(args.jd)
+
+    jd_keywords = top_keywords(jd_text, args.keywords)
+    resume_lines = extract_candidate_lines(resume_text)
+    experience_lines = extract_candidate_lines(experience_text)
+
+    scored_resume = score_lines(resume_lines, jd_keywords, "resume")
+    scored_experience = score_lines(experience_lines, jd_keywords, "experience")
+
+    selected_resume = dedupe_scored(scored_resume, args.resume_highlights)
+    selected_experience = dedupe_scored(scored_experience, args.experience_highlights)
+
+    return render_resume(
+        title=infer_title(jd_text),
+        base_resume=resume_text,
+        jd_keywords=jd_keywords,
+        selected_resume_lines=selected_resume,
+        selected_experience_lines=selected_experience,
+    )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Tailor a resume draft to a job description using your real source material."
+    )
+    parser.add_argument("--resume", type=Path, required=True, help="Path to your base resume .txt/.md")
+    parser.add_argument(
+        "--experience",
+        type=Path,
+        required=True,
+        help="Path to your experience bank .txt/.md",
+    )
+    parser.add_argument("--jd", type=Path, required=True, help="Path to the job description .txt/.md")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("outputs/tailored_resume.md"),
+        help="Where to write the tailored resume draft",
+    )
+    parser.add_argument("--keywords", type=int, default=35, help="Number of JD keywords to consider")
+    parser.add_argument(
+        "--resume-highlights",
+        type=int,
+        default=8,
+        help="Number of existing resume lines to select",
+    )
+    parser.add_argument(
+        "--experience-highlights",
+        type=int,
+        default=8,
+        help="Number of experience-bank lines to select",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    output = tailor_resume(args)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(output, encoding="utf-8")
+    print(f"Wrote tailored resume draft to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
